@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>IF.Drive Parking</title>
+
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+
+    <style>
+        body, html { margin: 0; padding: 0; height: 100%; width: 100%; }
+        #map { height: 100vh; width: 100vw; background: #e5e5e5; }
+        .gps-btn {
+            position: absolute; bottom: 20px; right: 20px; z-index: 1000;
+            background: white; padding: 10px; border-radius: 50%;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.3); cursor: pointer;
+            font-size: 20px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="map"></div>
+<div class="gps-btn" onclick="locateUser()">📍</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<script>
+    // 0. Отримуємо об'єкт Telegram одразу
+    const tg = window.Telegram.WebApp;
+
+    // Повідомляємо телеграм, що ми готові (найперша дія)
+    tg.ready();
+    tg.expand();
+
+    // 1. Ініціалізація карти
+    var map = L.map('map').setView([48.9226, 24.7111], 15);
+
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+        attribution: '&copy; OSM',
+        maxZoom: 20
+    }).addTo(map);
+
+    // Змінні
+    let currentUserLat = null;
+    let currentUserLon = null;
+
+    // 2. Локація
+    function locateUser() {
+        console.log("Шукаю локацію...");
+        map.locate({setView: true, maxZoom: 17, enableHighAccuracy: true});
+    }
+
+    // Автоматичний запуск пошуку локації при старті (за бажанням)
+    // locateUser();
+
+    map.on('locationfound', function(e) {
+        currentUserLat = e.latlng.lat;
+        currentUserLon = e.latlng.lng;
+
+        // Видаляємо старі маркери локації
+        map.eachLayer((layer) => {
+            if (layer._path && layer.options.color === '#2196F3') {
+                map.removeLayer(layer);
+            }
+        });
+
+        // --- ВИПРАВЛЕННЯ ---
+        // Якщо радіус точності більше 500 метрів (як на ПК), малюємо фіксоване коло,
+        // щоб не перекривати все місто.
+        let visualRadius = e.accuracy / 2;
+        if (visualRadius > 300) visualRadius = 300;
+
+        L.circle(e.latlng, {
+            radius: visualRadius,
+            color: '#2196F3',
+            opacity: 0.5,
+            fillOpacity: 0.2,
+            interactive: false // <--- ЦЕ ГОЛОВНЕ! Кліки проходитимуть крізь коло
+        }).addTo(map);
+
+        L.marker(e.latlng).addTo(map).bindPopup("Ви тут").openPopup();
+    });
+
+    map.on('locationerror', function(e) {
+        // Якщо користувач не дав доступ до GPS
+        console.warn("Локацію не знайдено:", e.message);
+    });
+
+    // 3. Завантаження парковок
+    async function loadParkingZones() {
+        try {
+            console.log("Завантажую парковки...");
+            let response = await fetch('/api/parking');
+
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+            let zones = await response.json();
+            if (!Array.isArray(zones)) zones = [];
+
+            if (zones.length === 0) {
+                console.log("Парковок немає.");
+                return;
+            }
+
+            zones.forEach(zone => {
+                if (zone.coordinates && zone.coordinates.length > 0) {
+                    let latLngs = zone.coordinates;
+
+                    // Колір залежно від статусу
+                    let color = '#808080'; // Сірий
+                    let opacity = 0.4;
+                    if (zone.status === 'FREE') { color = '#4CAF50'; opacity = 0.6; }
+                    else if (zone.status === 'BUSY') { color = '#FFC107'; opacity = 0.6; }
+                    else if (zone.status === 'FULL') { color = '#F44336'; opacity = 0.7; }
+
+                    // Рамка (синя, якщо платна)
+                    let strokeColor = (zone.zoneType && zone.zoneType.startsWith('PAID')) ? '#2196F3' : color;
+
+                    let polygon = L.polygon(latLngs, {
+                        color: strokeColor,
+                        fillColor: color,
+                        fillOpacity: opacity,
+                        weight: 2
+                    }).addTo(map);
+
+                    let popupContent = `
+                        <div style="text-align: center; font-family: sans-serif;">
+                            <h3 style="margin: 0 0 5px;">🅿️ ${zone.name || 'Парковка'}</h3>
+                            <p style="margin: 5px 0;"><b>Ціна:</b> ${zone.pricePerHour || 0} грн/год</p>
+                            <hr style="margin: 5px 0; border: 0; border-top: 1px solid #ccc;">
+                            <p style="font-size: 12px; color: #666;">Статус місць:</p>
+                            <div style="display: flex; gap: 5px; justify-content: center;">
+                                <button onclick="updateParkingStatus('${zone.id}', 'FREE')" style="background:#4CAF50; color:white; border:none; padding:8px 12px; border-radius:4px; font-size:14px;">🟢 Вільно</button>
+                                <button onclick="updateParkingStatus('${zone.id}', 'FULL')" style="background:#F44336; color:white; border:none; padding:8px 12px; border-radius:4px; font-size:14px;">🔴 Забито</button>
+                            </div>
+                        </div>
+                    `;
+                    polygon.bindPopup(popupContent);
+                }
+            });
+            console.log("Завантажено зон:", zones.length);
+
+        } catch (e) {
+            console.error(e);
+            // Не використовуємо alert при завантаженні, щоб не дратувати користувача
+        }
+    }
+
+    // 4. Оновлення статусу (Виправлена версія)
+    window.updateParkingStatus = async function(id, status) {
+        console.log(`Спроба оновити статус: ID=${id}, Status=${status}`);
+
+        // --- 1. ПІДГОТОВКА ДАНИХ ---
+        let lat = currentUserLat;
+        let lon = currentUserLon;
+        let userId = 0;
+
+        const user = tg.initDataUnsafe?.user;
+
+        // Визначаємо User ID
+        if (user) {
+            userId = user.id;
+        } else if (tg.platform === 'unknown') {
+            userId = 12345; // Тестовий ID для браузера
+        }
+
+        // --- ВИПРАВЛЕННЯ ДЛЯ ПК (Щоб не було помилки 400) ---
+        // Якщо координат немає (наприклад, на ПК не дали доступ),
+        // але ми в тестовому режимі — ставимо центр Франківська.
+        if (!lat && tg.platform === 'unknown') {
+            console.warn("Координати відсутні. Використовую тестові координати.");
+            lat = 48.9226;
+            lon = 24.7111;
+        }
+
+        if (!lat) {
+            safeAlert("Не вдалося визначити вашу геолокацію. Натисніть кнопку 📍.");
+            return;
+        }
+
+        // --- 2. ВІДПРАВКА ЗАПИТУ ---
+        try {
+            const payload = {
+                parkingId: id,
+                status: status,
+                userLat: lat,
+                userLon: lon,
+                userId: userId
+            };
+
+            console.log("Відправляю на сервер:", JSON.stringify(payload));
+
+            let response = await fetch('/api/parking/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            let text = await response.text();
+            console.log("Відповідь сервера:", response.status, text);
+
+            if (response.ok) {
+                // Успіх
+                safePopup('Успіх!', 'Статус парковки оновлено.');
+                map.closePopup();
+                // Оновлюємо дані на карті без перезавантаження всієї сторінки
+                setTimeout(() => {
+                    // Очищаємо старі шари парковок (окрім карти і маркера юзера)
+                    map.eachLayer((layer) => {
+                        if (layer instanceof L.Polygon) {
+                            map.removeLayer(layer);
+                        }
+                    });
+                    loadParkingZones(); // Завантажуємо наново
+                }, 1000);
+            } else {
+                // Помилка від сервера (наприклад 400)
+                safeAlert("Помилка сервера: " + text);
+            }
+        } catch (e) {
+            console.error(e);
+            safeAlert("Помилка мережі або коду: " + e.message);
+        }
+    };
+
+    // --- ДОДАТКОВІ ФУНКЦІЇ (Щоб не падало в браузері) ---
+
+    function safeAlert(msg) {
+        if (tg.platform === 'unknown' || !tg.showAlert) {
+            alert(msg); // Звичайний браузерний алерт
+        } else {
+            tg.showAlert(msg); // Нативний Telegram
+        }
+    }
+
+    function safePopup(title, msg) {
+        if (tg.platform === 'unknown' || !tg.showPopup) {
+            // У браузері просто alert, бо popup там немає
+            alert(title + '\n' + msg);
+        } else {
+            try {
+                tg.showPopup({ title: title, message: msg, buttons: [{type: 'ok'}] });
+            } catch (e) {
+                // Якщо версія Telegram дуже стара і не підтримує popup
+                tg.showAlert(msg);
+            }
+        }
+    }
+
+    // Запуск
+    loadParkingZones();
+</script>
+
+</body>
+</html>
